@@ -1,0 +1,77 @@
+# ---------------------------------------------------------------------------
+# Build context exclusions for the FrostGuard telemetry simulator image.
+# Goal: keep the image small and guarantee no credentials or local state
+# ever enter the build context.
+# ---------------------------------------------------------------------------
+
+# Credentials & secrets — NEVER ship these into an image.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials.json
+secrets.json
+
+# Virtual environments (rebuilt inside the image from requirements.txt).
+.venv/
+venv/
+env/
+ENV/
+
+# Python caches / bytecode.
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & coverage artifacts (tests are not part of the runtime image).
+tests/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+verification-results.xml
+*.junit.xml
+
+# Graphify / static-analysis artifacts.
+graphify/
+.graphify/
+graphify.json
+graphify-out/
+*.graphify
+**/graphify/**
+
+# Generated fixtures / local run output (not needed at runtime).
+integration_events.jsonl
+
+# Version control & editor/OS noise.
+.git/
+.gitignore
+.github/
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*~
+
+# Local docs & project bookkeeping (not needed at runtime).
+AGENTS.md
+AI_USAGE.md
+PROJECT_CONTEXT.md
+TASKS.md
+VERIFICATION.md
+walkthrough.md
+
+# Docker meta files — must not be baked into the image.
+Dockerfile
+.dockerignore

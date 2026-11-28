@@ -12,11 +12,88 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 
 class ConfigError(RuntimeError):
     """Raised when the runtime configuration is invalid or incomplete."""
+
+
+#: Filenames searched for a local ``.env``, in order, when
+#: ``load_dotenv_file`` is asked to auto-discover one.
+_ENV_FILENAMES = (".env", ".env.local")
+
+
+def load_dotenv_file(path: Optional[str] = None) -> Optional[Path]:
+    """Load a ``.env`` file into ``os.environ``.
+
+    Real environment variables always win: a key that is already present in
+    ``os.environ`` is *not* overwritten by the file. This keeps Kubernetes /
+    Condense-injected configuration authoritative over a stray local file.
+
+    When ``path`` is omitted the following locations are tried in order:
+
+    1. ``$ENV_FILE`` (explicit override)
+    2. ``./.env`` relative to the current working directory
+    3. ``<project root>/.env`` (the directory containing ``src/``)
+    4. ``<project root>/../.env`` (one level above the project root, which is
+       where the workspace-level ``.env`` lives)
+
+    Returns the path that was loaded, or ``None`` when no file was found.
+    A malformed line is ignored rather than aborting startup.
+    """
+    candidates: List[Path] = []
+    if path:
+        candidates.append(Path(path))
+    else:
+        explicit = os.environ.get("ENV_FILE")
+        if explicit:
+            candidates.append(Path(explicit))
+        cwd = Path.cwd()
+        project_root = Path(__file__).resolve().parent.parent
+        for base in (cwd, project_root, project_root.parent):
+            for name in _ENV_FILENAMES:
+                candidates.append(base / name)
+
+    seen = set()
+    for candidate in candidates:
+        resolved = candidate.expanduser()
+        try:
+            key = resolved.resolve()
+        except OSError:  # pragma: no cover - defensive
+            key = resolved
+        if key in seen:
+            continue
+        seen.add(key)
+        if not resolved.is_file():
+            continue
+        _apply_env_file(resolved)
+        return resolved
+    return None
+
+
+def _apply_env_file(path: Path) -> None:
+    """Parse ``KEY=VALUE`` lines and inject them into ``os.environ``."""
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        # Strip a single layer of matching quotes.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        # Never clobber a value that the runtime already provided.
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 #: Environment source used by the getters below. Defaults to the process
@@ -127,28 +204,34 @@ class Config:
         return self.output_topic
 
     def producer_conf(self) -> dict:
-        """Build the kafka-python producer configuration dict."""
+        """Build the confluent-kafka (librdkafka) producer configuration dict.
+
+        confluent-kafka uses librdkafka's dotted property names rather than
+        kafka-python's underscore names, and performs **no** serialization for
+        you — callers must hand :meth:`Producer.produce` ``bytes`` values and
+        keys (see :mod:`src.producer`). There is therefore no ``*_serializer``
+        key here, and no per-call ``flush`` timeout: the effective delivery
+        deadline is governed by ``delivery.timeout.ms`` below.
+        """
         conf = {
-            "bootstrap_servers": self.bootstrap_servers,
-            "client_id": self.producer_client_id,
-            "security_protocol": self.security_protocol,
+            "bootstrap.servers": self.bootstrap_servers,
+            "client.id": self.producer_client_id,
+            "security.protocol": self.security_protocol,
             "acks": self.producer_acks,
             "retries": self.producer_retries,
-            "linger_ms": self.producer_linger_ms,
-            "batch_size": self.producer_batch_size,
-            "enable_idempotence": True,
-            "max_in_flight_requests_per_connection": 5,
-            "request_timeout_ms": self.delivery_confirm_timeout_seconds * 1000,
-            "delivery_timeout_ms": self.delivery_confirm_timeout_seconds * 1000,
-            "value_serializer": lambda v: v,
-            "key_serializer": lambda k: k.encode("utf-8") if isinstance(k, str) else k,
+            "linger.ms": self.producer_linger_ms,
+            "batch.size": self.producer_batch_size,
+            "enable.idempotence": True,
+            "max.in.flight.requests.per.connection": 5,
+            "request.timeout.ms": self.delivery_confirm_timeout_seconds * 1000,
+            "delivery.timeout.ms": self.delivery_confirm_timeout_seconds * 1000,
         }
         if self.security_protocol.upper().startswith("SASL"):
-            conf["sasl_mechanism"] = self.sasl_mechanism
+            conf["sasl.mechanism"] = self.sasl_mechanism
             if self.sasl_username:
-                conf["sasl_plain_username"] = self.sasl_username
+                conf["sasl.username"] = self.sasl_username
             if self.sasl_password:
-                conf["sasl_plain_password"] = self.sasl_password
+                conf["sasl.password"] = self.sasl_password
         return conf
 
     def safe_summary(self) -> dict:
@@ -178,10 +261,18 @@ def load_config(env: Optional[dict] = None) -> Config:
     ``env`` allows tests to inject a mapping instead of the process env; when
     supplied it is used as the *only* source and the process environment is
     left untouched (so tests are order-independent).
+
+    When ``env`` is not supplied, a local ``.env`` file is auto-discovered and
+    loaded first (see :func:`load_dotenv_file`). Real environment variables
+    always take precedence over values from the file.
     """
     global _SOURCE
     previous = _SOURCE
-    _SOURCE = {k: str(v) for k, v in env.items()} if env is not None else os.environ
+    if env is not None:
+        _SOURCE = {k: str(v) for k, v in env.items()}
+    else:
+        load_dotenv_file()
+        _SOURCE = os.environ
     try:
         return _load_config_impl()
     finally:
@@ -196,11 +287,14 @@ def _load_config_impl() -> Config:
         required=True,
     )
     # Canonical name is KAFKA_BOOTSTRAP_SERVERS; KAFKA_BROKER_URL is accepted
-    # as a legacy alias so existing local .env files keep working.
+    # as a legacy alias so existing local .env files keep working. An empty
+    # value for either (e.g. a blank line in .env) falls through to the other.
     bootstrap = _get_str("KAFKA_BOOTSTRAP_SERVERS") or _get_str("KAFKA_BROKER_URL")
     if not bootstrap:
         raise ConfigError(
-            "missing required environment variable: KAFKA_BOOTSTRAP_SERVERS"
+            "missing required environment variable: KAFKA_BOOTSTRAP_SERVERS "
+            "(set it in your environment or in a .env file; KAFKA_BROKER_URL "
+            "is accepted as a legacy alias)"
         )
 
     # Platform routing topics. The simulator emits telemetry to the output

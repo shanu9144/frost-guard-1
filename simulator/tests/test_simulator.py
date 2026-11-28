@@ -50,47 +50,51 @@ def make_config(**overrides) -> Config:
 
 
 class FakeFuture:
-    def __init__(self, fail: bool = False):
-        self.fail = fail
-        self._cb = None
-        self._err = None
-
-    def add_callback(self, cb):
-        self._cb = cb
-        if not self.fail and self._cb:
-            class Meta:
-                topic = "t"
-                partition = 0
-                offset = 0
-            self._cb(Meta())
-
-    def add_errback(self, cb):
-        self._err = cb
-        if self.fail and self._err:
-            self._err(RuntimeError("boom"))
+    """Deprecated kafka-python-style future. Kept only for reference; the
+    confluent-kafka fake delivers via a callback instead."""
 
 
 class FakeKafkaProducer:
-    """Captures sends instead of talking to a broker."""
+    """In-memory stand-in for confluent_kafka.Producer.
+
+    Mimics confluent-kafka's shape: ``produce()`` is non-blocking and invokes
+    the supplied ``callback(err, msg)`` immediately (synchronously, for
+    determinism in tests), ``poll()`` is a no-op, and ``flush()``/``close()``
+    take no arguments.
+    """
 
     instances = []
 
-    def __init__(self, **conf):
-        self.conf = conf
+    def __init__(self, conf=None, **kwargs):
+        self.conf = conf if conf is not None else kwargs
         self.sent = []
         self.flushed = 0
+        self.polled = 0
         self.closed = False
         self.fail_next = False
         FakeKafkaProducer.instances.append(self)
 
-    def send(self, topic, key=None, value=None):
+    def produce(self, topic, key=None, value=None, callback=None):
         self.sent.append({"topic": topic, "key": key, "value": value})
-        return FakeFuture(fail=self.fail_next)
+        if callback is not None:
+            if self.fail_next:
+                callback(RuntimeError("boom"), None)
+            else:
+                msg_topic = topic
 
-    def flush(self, timeout=None):
+                class _Meta:
+                    topic = msg_topic
+                    partition = 0
+                    offset = 0
+                callback(None, _Meta())
+
+    def poll(self, timeout=0):
+        self.polled += 1
+
+    def flush(self):
         self.flushed += 1
 
-    def close(self, timeout=None):
+    def close(self):
         self.closed = True
 
 
@@ -156,15 +160,15 @@ def test_safe_summary_never_leaks_credentials():
 def test_producer_conf_includes_sasl_when_sasl_protocol():
     cfg = make_config()
     conf = cfg.producer_conf()
-    assert conf["sasl_mechanism"] == "SCRAM-SHA-512"
-    assert conf["sasl_plain_username"] == "user"
-    assert conf["enable_idempotence"] is True
+    assert conf["sasl.mechanism"] == "SCRAM-SHA-512"
+    assert conf["sasl.username"] == "user"
+    assert conf["enable.idempotence"] is True
 
 
 def test_producer_conf_omits_sasl_for_plaintext():
     cfg = make_config(KAFKA_SECURITY_PROTOCOL="PLAINTEXT")
     conf = cfg.producer_conf()
-    assert "sasl_mechanism" not in conf
+    assert "sasl.mechanism" not in conf
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +352,7 @@ def test_producer_publishes_keyed_by_vehicle_id():
     prod = TelemetryProducer(cfg, producer_factory=FakeKafkaProducer)
     prod.publish("VEH-1001", {"event_id": "e1"})
     fake = FakeKafkaProducer.instances[-1]
-    assert fake.sent[0]["key"] == "VEH-1001"
+    assert fake.sent[0]["key"] == b"VEH-1001"
     assert json.loads(fake.sent[0]["value"]) == {"event_id": "e1"}
     assert fake.sent[0]["topic"] == "x0-team_frostguard.telemetry.v2"
 

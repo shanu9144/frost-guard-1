@@ -1,11 +1,22 @@
 """Kafka producer wrapper with delivery confirmation and graceful shutdown.
 
-* Uses the vehicle ID as the message key (partition affinity per vehicle).
-* Delivery confirmations are tracked with a callback; failures are retried by
-  kafka-python's own bounded retry policy, and a local counter records both
-  confirmed and failed deliveries.
-* :meth:`shutdown` flushes pending messages with a timeout and closes the
-  producer so no in-flight message is lost on SIGTERM.
+Built on **confluent-kafka** (librdkafka). Key API differences from the
+previously used kafka-python client, all handled here:
+
+* :meth:`Producer.produce` is non-blocking and takes a ``callback=``; the
+  callback receives ``(err, msg)`` where a truthy ``err`` is a failure.
+* Delivery results are only served while the client is polled. ``poll(0)`` is
+  called after each ``produce`` so callbacks fire promptly and the local queue
+  applies backpressure instead of growing unbounded.
+* ``flush()`` takes **no** per-call timeout — the delivery deadline is
+  governed by ``delivery.timeout.ms`` (see :meth:`Config.producer_conf`).
+* ``close()`` takes no timeout argument.
+* No serializer hooks: values and keys are handed over as UTF-8 ``bytes``.
+
+Behaviour preserved: the vehicle ID is the message key (partition affinity per
+vehicle), delivery confirmations are counted, and :meth:`shutdown` flushes
+pending messages and closes the producer exactly once so nothing in flight is
+lost on SIGTERM.
 """
 
 from __future__ import annotations
@@ -19,18 +30,25 @@ from .config import Config
 
 logger = logging.getLogger("frostguard.producer")
 
-try:  # pragma: no cover - exercised only when kafka-python is installed
-    from kafka import KafkaProducer
-    from kafka.errors import KafkaError
-except Exception:  # pragma: no cover - allows import in test envs
-    KafkaProducer = None
+try:  # pragma: no cover - exercised only when confluent-kafka is installed
+    from confluent_kafka import Producer
 
-    class KafkaError(Exception):  # type: ignore
-        pass
+    _KAFKA_IMPORT_ERROR: Optional[BaseException] = None
+except Exception as _exc:  # pragma: no cover - allows import in test envs
+    Producer = None
+    # Keep the *real* import failure so __init__ can report it verbatim
+    # instead of a misleading "not installed" message.
+    _KAFKA_IMPORT_ERROR = _exc
+
+
+def _msg_field(msg, name):
+    """Read a field from a confluent-kafka Message (attr or accessor)."""
+    value = getattr(msg, name, None)
+    return value() if callable(value) else value
 
 
 class TelemetryProducer:
-    """Thin, testable wrapper around :class:`kafka.KafkaProducer`."""
+    """Thin, testable wrapper around :class:`confluent_kafka.Producer`."""
 
     def __init__(self, config: Config, producer_factory: Optional[Callable] = None):
         self.config = config
@@ -42,53 +60,69 @@ class TelemetryProducer:
 
         factory = producer_factory
         if factory is None:
-            if KafkaProducer is None:
+            if Producer is None:
+                detail = ""
+                if _KAFKA_IMPORT_ERROR is not None:
+                    detail = (
+                        f" (import failed with "
+                        f"{type(_KAFKA_IMPORT_ERROR).__name__}: {_KAFKA_IMPORT_ERROR})"
+                    )
                 raise RuntimeError(
-                    "kafka-python is not installed; install requirements.txt"
+                    "confluent-kafka could not be imported"
+                    f"{detail}. Install it with "
+                    "'python -m pip install -r requirements.txt -i "
+                    "https://pypi.tuna.tsinghua.edu.cn/simple' using the "
+                    "SAME interpreter you run the app with."
                 )
-            factory = KafkaProducer
-        self._producer = factory(**config.producer_conf())
+            factory = Producer
+        self._producer = factory(config.producer_conf())
         logger.info("producer initialised for topic=%s", self.topic)
 
     # -- callbacks ---------------------------------------------------------
-    def _on_send_success(self, record_metadata) -> None:
+    def _on_delivery(self, err, msg) -> None:
+        """confluent-kafka delivery report: a truthy ``err`` means failure."""
+        if err is not None:
+            with self._lock:
+                self._failed += 1
+            logger.error("delivery failed: %s", err)
+            return
         with self._lock:
             self._confirmed += 1
         logger.debug(
             "delivered topic=%s partition=%s offset=%s",
-            record_metadata.topic,
-            record_metadata.partition,
-            record_metadata.offset,
+            _msg_field(msg, "topic"),
+            _msg_field(msg, "partition"),
+            _msg_field(msg, "offset"),
         )
-
-    def _on_send_error(self, exc) -> None:
-        with self._lock:
-            self._failed += 1
-        logger.error("delivery failed: %s", exc)
 
     # -- publishing --------------------------------------------------------
     def publish(self, key: str, event_dict: dict) -> None:
         """Publish one event, keyed by ``vehicle_id``.
 
-        Blocks on the send future when a future is returned so backpressure is
-        respected and delivery confirmation is observed before continuing.
+        ``produce`` is asynchronous; the delivery report is observed via
+        :meth:`_on_delivery`. ``poll(0)`` is called straight after so callbacks
+        are served and a full local queue raises ``BufferError`` (natural
+        backpressure) rather than silently accumulating.
         """
         if self._closed:
             raise RuntimeError("producer is closed")
         value = json.dumps(event_dict, separators=(",", ":")).encode("utf-8")
-        future = self._producer.send(self.topic, key=key, value=value)
-        if future is not None:
-            future.add_callback(self._on_send_success)
-            future.add_errback(self._on_send_error)
-
-    def flush(self, timeout: Optional[float] = None) -> None:
-        timeout = timeout if timeout is not None else float(
-            self.config.delivery_confirm_timeout_seconds
+        key_bytes = key.encode("utf-8") if isinstance(key, str) else key
+        self._producer.produce(
+            self.topic,
+            key=key_bytes,
+            value=value,
+            callback=self._on_delivery,
         )
-        try:
-            self._producer.flush(timeout=timeout)
-        except TypeError:  # pragma: no cover - some fakes take no timeout
-            self._producer.flush()
+        self._producer.poll(0)
+
+    def flush(self) -> None:
+        """Block until all in-flight messages are delivered or time out.
+
+        confluent-kafka's ``flush`` takes no per-call timeout argument; the
+        delivery deadline comes from ``delivery.timeout.ms``.
+        """
+        self._producer.flush()
 
     def shutdown(self) -> None:
         """Flush pending deliveries and close the producer exactly once."""
@@ -100,8 +134,6 @@ class TelemetryProducer:
             logger.warning("flush during shutdown failed: %s", exc)
         finally:
             try:
-                self._producer.close(timeout=self.config.delivery_confirm_timeout_seconds)
-            except TypeError:  # pragma: no cover
                 self._producer.close()
             except Exception as exc:  # pragma: no cover
                 logger.warning("producer close failed: %s", exc)
@@ -122,3 +154,4 @@ class TelemetryProducer:
     def failed(self) -> int:
         with self._lock:
             return self._failed
+

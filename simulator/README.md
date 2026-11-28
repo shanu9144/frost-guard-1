@@ -82,6 +82,26 @@ chronological timestamps, configurable durations, Kafka keys, delivery
 confirmation/failure handling and configuration validation. No broker or real
 credentials are required.
 
+## Offline integration export
+
+To exercise the FrostGuard correlator before building the Docker image, export
+telemetry for every scenario to a single JSONL file — no Kafka broker and no
+credentials required:
+
+```bash
+python scripts/export_test_events.py --output integration_events.jsonl
+```
+
+Options: `--interval` (seconds between events, default 60), `--duration`
+(seconds, default 240 — clamped up to the correlator detection minimum),
+`--passes` (repeat the scenario set with offset timestamps), `--thermal-high`,
+`--thermal-critical`, `--geofences`.
+
+The script reuses the production scenario builders, so the exported records are
+schema-identical to what the live producer publishes. It prints a
+machine-readable summary with the event count and output path. Last run: **41
+events across 8 scenarios** → `integration_events.jsonl`.
+
 ## Project documents
 
 | File | Purpose |

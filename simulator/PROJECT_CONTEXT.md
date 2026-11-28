@@ -27,7 +27,7 @@ workspace root. This simulator produces records byte-compatible with it.
 
 | Module | Responsibility |
 |--------|----------------|
-| `src/config.py` | Load + validate env config; build kafka-python config; credential-free summary. |
+| `src/config.py` | Load + validate env config; build confluent-kafka (librdkafka) config; credential-free summary. |
 | `src/models.py` | `TelemetryEvent` dataclass → contract-compatible dict. |
 | `src/scenarios.py` | The 8 scenario builders + duration→event-count logic. |
 | `src/generator.py` | Seeded RNG, scenario selection strategy, vehicle assignment, event stream. |

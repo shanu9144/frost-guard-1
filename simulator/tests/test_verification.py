@@ -59,46 +59,51 @@ def make_config(**overrides) -> Config:
     return load_config(env=env)
 
 
-class FakeMeta:
-    topic = "x0-team_frostguard.telemetry.v2"
-    partition = 0
-    offset = 0
-
-
 class FakeFuture:
-    def __init__(self, fail: bool = False):
-        self.fail = fail
-
-    def add_callback(self, cb):
-        if not self.fail:
-            cb(FakeMeta())
-
-    def add_errback(self, cb):
-        if self.fail:
-            cb(RuntimeError("simulated broker failure"))
+    """Deprecated kafka-python-style future. Kept only for reference; the
+    confluent-kafka fake delivers via a callback instead."""
 
 
 class FakeKafkaProducer:
-    """In-memory stand-in for kafka.KafkaProducer."""
+    """In-memory stand-in for confluent_kafka.Producer.
+
+    ``produce()`` is non-blocking and invokes the supplied ``callback(err,
+    msg)`` immediately for deterministic tests; ``poll()`` is a no-op and
+    ``flush()``/``close()`` take no arguments — matching confluent-kafka.
+    """
 
     instances: List["FakeKafkaProducer"] = []
 
-    def __init__(self, **conf):
-        self.conf = conf
+    def __init__(self, conf=None, **kwargs):
+        self.conf = conf if conf is not None else kwargs
         self.sent = []
         self.flush_calls = 0
+        self.polled = 0
         self.closed = False
         self.fail_next = False
         FakeKafkaProducer.instances.append(self)
 
-    def send(self, topic, key=None, value=None):
+    def produce(self, topic, key=None, value=None, callback=None):
         self.sent.append({"topic": topic, "key": key, "value": value})
-        return FakeFuture(fail=self.fail_next)
+        if callback is not None:
+            if self.fail_next:
+                callback(RuntimeError("simulated broker failure"), None)
+            else:
+                msg_topic = topic
 
-    def flush(self, timeout=None):
+                class _Meta:
+                    topic = msg_topic
+                    partition = 0
+                    offset = 0
+                callback(None, _Meta())
+
+    def poll(self, timeout=0):
+        self.polled += 1
+
+    def flush(self):
         self.flush_calls += 1
 
-    def close(self, timeout=None):
+    def close(self):
         self.closed = True
 
 
@@ -404,7 +409,7 @@ def test_message_key_is_vehicle_id():
     prod = TelemetryProducer(cfg, producer_factory=FakeKafkaProducer)
     prod.publish("VEH-7777", {"event_id": "e1"})
     fake = FakeKafkaProducer.instances[-1]
-    assert fake.sent[0]["key"] == "VEH-7777"
+    assert fake.sent[0]["key"] == b"VEH-7777"
 
 
 def test_every_published_message_is_keyed():
@@ -477,9 +482,10 @@ def test_retry_configuration_passed_to_producer():
     cfg = make_config(KAFKA_PRODUCER_RETRIES="7")
     TelemetryProducer(cfg, producer_factory=FakeKafkaProducer)
     fake = FakeKafkaProducer.instances[-1]
+    # confluent-kafka uses librdkafka's dotted property names.
     assert fake.conf["retries"] == 7
     assert fake.conf["acks"] == "all"
-    assert fake.conf["enable_idempotence"] is True
+    assert fake.conf["enable.idempotence"] is True
 
 
 def test_shutdown_flushes_and_closes_once():

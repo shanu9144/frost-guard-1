@@ -17,7 +17,7 @@ python -m pytest tests/ -v --tb=short --junitxml=verification-results.xml
 |------|-------|
 | Python | 3.12.14 |
 | pytest | 9.2.0 |
-| kafka-python | 2.0.2 |
+| confluent-kafka | >=2.3.0,<3.0.0 |
 | Virtualenv | `/home/condense/workspace/.venv` |
 | Kafka | **mocked** — no broker or credentials required |
 
@@ -25,12 +25,12 @@ python -m pytest tests/ -v --tb=short --junitxml=verification-results.xml
 
 | Metric | Value |
 |--------|-------|
-| **Total collected** | 110 |
-| **Passed** | 110 |
+| **Total collected** | 133 |
+| **Passed** | 133 |
 | **Failed** | 0 |
 | **Errors** | 0 |
 | **Skipped** | 0 |
-| **Duration** | 1.826 s |
+| **Duration** | 2.66 s |
 | **Exit code** | **0** |
 | **JUnit report** | `verification-results.xml` |
 
@@ -40,15 +40,41 @@ python -m pytest tests/ -v --tb=short --junitxml=verification-results.xml
 |--------|-------|
 | `tests/test_simulator.py` | 34 |
 | `tests/test_verification.py` | 76 |
-| **Total** | **110** |
+| `tests/test_export_script.py` | 23 |
+| **Total** | **133** |
 
 ## Latest run
 
-- **Status:** ✅ PASS — 110 passed, 0 failed, 0 errors, 0 skipped.
+- **Status:** ✅ PASS — 133 passed, 0 failed, 0 errors, 0 skipped.
 - **Exit code:** 0
 - **Command:** `python -m pytest tests/ -v --tb=short --junitxml=verification-results.xml`
 - **Working directory:** `/home/condense/workspace/simulator`
 - **Kafka:** mocked — no broker or credentials used.
+
+## Offline export run (integration test-data)
+
+Executed after the suite passed, with no Kafka broker and no credentials:
+
+```bash
+cd /home/condense/workspace/simulator
+source /home/condense/workspace/.venv/bin/activate
+python scripts/export_test_events.py --output integration_events.jsonl
+```
+
+| Metric | Value |
+|--------|-------|
+| **Exit code** | **0** |
+| **Scenarios exported** | 8 / 8 |
+| **Events written** | **41** |
+| **Lines in file** | 41 (all valid JSON) |
+| **Output file** | `/home/condense/workspace/simulator/integration_events.jsonl` |
+| **Duration / interval** | 240 s / 60 s |
+| **Credentials in file** | 0 (grep for `sasl|password|secret|bootstrap` → no matches) |
+
+Per-scenario counts: `normal_transit` 5, `authorized_delivery` 5,
+`unauthorized_movement` 5, `suspicious_cargo_access` 5, `refrigeration_failure`
+5, `combined_incident` 5, `incident_recovery` 5, `telemetry_integrity_anomaly`
+6 (the extra event is the deliberate out-of-order record).
 
 ### Failures encountered and fixed
 
