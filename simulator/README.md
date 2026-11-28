@@ -102,16 +102,7 @@ schema-identical to what the live producer publishes. It prints a
 machine-readable summary with the event count and output path. Last run: **41
 events across 8 scenarios** → `integration_events.jsonl`.
 
-## Project documents
 
-| File | Purpose |
-|------|---------|
-| `AGENTS.md` | Working guide for AI agents / contributors |
-| `PROJECT_CONTEXT.md` | Architecture and context |
-| `TASKS.md` | Work queue |
-| `VERIFICATION.md` | Test evidence (real counts + exit codes) |
-| `AI_USAGE.md` | AI assistance disclosure |
-| `walkthrough.md` | Design walkthrough |
 
 ## Notes
 
